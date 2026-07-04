@@ -13,6 +13,12 @@ env_cfg:
   env_path: ${oc.env:AGENTARK_ENV_PATH}
   mod_path: ${oc.env:AGENTARK_MOD_PATH}
   task_type: RLTask
+  # Hard timeouts (seconds) for blocking Unity calls, enforced server-side.
+  # On timeout the env can be marked broken, dropped from the pool, and recreated
+  # on demand without crashing unrelated rollout samples.
+  reset_timeout_s: 600
+  step_timeout_s: 120
+  close_timeout_s: 60
   runtime_sandbox:
     enabled: true
     runtime_platform: linux

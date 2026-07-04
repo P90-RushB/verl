@@ -215,6 +215,7 @@ class AgentArkEnvAgentLoop(AgentLoopBase):
         assistant_turns = 0
         env_turns = 0
         done = False
+        env_failed = False
 
         try:
             started = await client.aacquire_start_env(
@@ -335,6 +336,7 @@ class AgentArkEnvAgentLoop(AgentLoopBase):
                 "tool_rewards": [0.0] * env_turns,
                 "num_env_steps": env_turns,
                 "max_env_steps": self.max_env_steps,
+                "env_failed": env_failed,
             },
         )
 

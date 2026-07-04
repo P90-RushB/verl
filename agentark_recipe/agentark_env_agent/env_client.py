@@ -13,9 +13,13 @@ import asyncio
 import base64
 import io
 import json
+import logging
+import time
 from typing import Any, Dict, Optional
 
 import requests
+
+logger = logging.getLogger(__file__)
 
 try:
     from PIL import Image
@@ -60,11 +64,26 @@ def decode_obs(obs: Dict[str, Any]) -> Dict[str, Any]:
 
 
 class AgentArkEnvClient:
-    """Thin async wrapper over the AgentArk env server HTTP API."""
+    """Thin async wrapper over the AgentArk env server HTTP API.
 
-    def __init__(self, base_url: str, timeout: float = 1200.0):
+    Resilience:
+    - per-call HTTP timeout (``timeout``),
+    - bounded retries with backoff for transient failures (timeouts, connection
+      errors, and 5xx responses). Deterministic 4xx client errors are not retried.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 1200.0,
+        *,
+        max_retries: int = 2,
+        retry_backoff_s: float = 1.0,
+    ):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_s = float(retry_backoff_s)
         self._session = requests.Session()
 
     def _url(self, path: str) -> str:
@@ -84,10 +103,39 @@ class AgentArkEnvClient:
                 detail = resp.text
             raise requests.HTTPError(f"{e}. response_body={detail}", response=resp, request=resp.request)
 
-    def _post(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        resp = self._session.post(self._url(path), json=payload, timeout=self.timeout)
-        self._raise_for_status_with_detail(resp)
-        return resp.json()
+    @staticmethod
+    def _is_retryable(exc: Exception) -> bool:
+        if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+            return True
+        if isinstance(exc, requests.HTTPError):
+            resp = getattr(exc, "response", None)
+            status = getattr(resp, "status_code", None)
+            return status is not None and 500 <= int(status) < 600
+        return False
+
+    def _post(self, path: str, payload: Dict[str, Any], *, timeout: Optional[float] = None) -> Dict[str, Any]:
+        eff_timeout = self.timeout if timeout is None else timeout
+        attempt = 0
+        while True:
+            try:
+                resp = self._session.post(self._url(path), json=payload, timeout=eff_timeout)
+                self._raise_for_status_with_detail(resp)
+                return resp.json()
+            except Exception as exc:
+                if attempt < self.max_retries and self._is_retryable(exc):
+                    wait = self.retry_backoff_s * (2**attempt)
+                    logger.warning(
+                        "env client %s failed (%s); retry %d/%d after %.1fs",
+                        path,
+                        type(exc).__name__,
+                        attempt + 1,
+                        self.max_retries,
+                        wait,
+                    )
+                    time.sleep(wait)
+                    attempt += 1
+                    continue
+                raise
 
     async def aacquire_start_env(
         self,
