@@ -99,18 +99,16 @@ def qwen2_5_vl_dedup_image_tokens(prompt_ids: list[int], processor):
     <|vision_start|><|image_pad|><|vision_end|>
     ```
     """
-    if (
-        processor is not None
-        and hasattr(processor, "image_processor")
-        and "Qwen2VLImageProcessor" in processor.image_processor.__class__.__name__
-    ):
-        prompt_ids = np.array(prompt_ids)
-        mask = np.ones(len(prompt_ids), dtype=bool)
-        is_value = (prompt_ids == processor.image_token_id) | (prompt_ids == processor.video_token_id)
-        mask[1:] &= ~(is_value[1:] & is_value[:-1])
-        return prompt_ids[mask].tolist()
-    else:
+    if processor is None or not hasattr(processor, "image_token_id"):
         return prompt_ids
+
+    prompt_ids = np.array(prompt_ids)
+    mask = np.ones(len(prompt_ids), dtype=bool)
+    is_value = prompt_ids == processor.image_token_id
+    if hasattr(processor, "video_token_id"):
+        is_value |= prompt_ids == processor.video_token_id
+    mask[1:] &= ~(is_value[1:] & is_value[:-1])
+    return prompt_ids[mask].tolist()
 
 
 def update_prometheus_config(config: PrometheusConfig, server_addresses: list[str], rollout_name: str | None = None):
