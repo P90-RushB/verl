@@ -36,35 +36,76 @@ inside AgentArk and can evolve without changing the verl-side recipe.
 
 ## Usage
 
-1. Start (and warm up) the env server in a separate shell:
+The env server runs in the AgentArk Python 3.10 environment; training runs in
+the verl Python 3.12 environment. They are separate processes that communicate
+over HTTP.
 
-   ```bash
-   bash agent-ark/scripts/run_env_server_mlagents.sh   # serves 127.0.0.1:18080
-   ```
+### 1. Start and warm up the env server
 
-2. Generate the dataset:
+Run this in the AgentArk repository from the Python 3.10 environment:
 
-   ```bash
-   DATA_DIR=/path/to/agentark_data
+```bash
+# Starts the FastAPI server on 127.0.0.1:18080. num_envs comes from the AgentArk
+# runtime config; keep it >= TRAIN_BATCH_SIZE * ROLLOUT_N.
+bash agent-ark/scripts/run_env_server_mlagents.sh
 
-   # Server-managed tasks: omit --task-name so task_name=None and the server
-   # chooses the task per GRPO group from uid.
-   python agentark_recipe/agentark_env_agent/generate_agentark_dataset.py \
-       --local-save-dir "${DATA_DIR}" \
-       --num-train 1000 --num-test 200
+# Optional warmup so the first rollout does not pay cold-start cost.
+PYTHONPATH=src "$MLAGENTS_PYTHON_BIN" -m agent_ark.ark_env.serving.warmup_envs \
+    --config config/ark_env/agentark_runtime_config.example.yaml \
+    --output tmp/warmup_snapshot.json
 
-   # Or pin a specific task:
-   python agentark_recipe/agentark_env_agent/generate_agentark_dataset.py \
-       --local-save-dir "${DATA_DIR}" \
-       --task-name my_task --num-train 1000 --num-test 200
-   ```
+curl -s http://127.0.0.1:18080/health
+```
 
-3. Launch training (connects to the running env server):
+### 2. Generate the dataset
 
-   ```bash
-   PYTHON=python MODEL_PATH=/path/to/Qwen3.5-9B DATA_DIR=/path/to/agentark_data \
-   bash agentark_recipe/agentark_env_agent/run_qwen3_5_9b_agentark_env_grpo.sh
-   ```
+Run this in the verl environment. Size `--num-train` for at least
+`total_training_steps * train_batch_size` rows.
+
+```bash
+DATA_DIR=/path/to/agentark_data
+
+# Server-managed tasks: omit --task-name so task_name=None and the server
+# chooses the task per GRPO group from uid.
+python agentark_recipe/agentark_env_agent/generate_agentark_dataset.py \
+    --local-save-dir "${DATA_DIR}" \
+    --num-train 1000 --num-test 200 --seed 1234
+
+# Or pin a specific task:
+python agentark_recipe/agentark_env_agent/generate_agentark_dataset.py \
+    --local-save-dir "${DATA_DIR}" \
+    --task-name my_task --num-train 1000 --num-test 200
+```
+
+### 3. Launch training
+
+The route-B single-node defaults use one vLLM EngineCore and disable FSDP
+offload. Re-enable offload only if your machine hits GPU memory limits.
+
+```bash
+PYTHON=python \
+MODEL_PATH=/path/to/Qwen3.5-9B \
+DATA_DIR=/path/to/agentark_data \
+NNODES=1 NGPUS_PER_NODE=8 \
+ROLLOUT_TP=8 ROLLOUT_N=8 \
+TRAIN_BATCH_SIZE=2 PPO_MINI_BATCH_SIZE=2 \
+AGENT_NUM_WORKERS=8 \
+TOTAL_EPOCHS=1 \
+TOTAL_TRAINING_STEPS=250 \
+SAVE_FREQ=50 TEST_FREQ=-1 \
+bash agentark_recipe/agentark_env_agent/run_qwen3_5_9b_agentark_env_grpo.sh \
+2>&1 | tee /tmp/train_agentark.log
+```
+
+- `TOTAL_TRAINING_STEPS=250` stops after 250 steps. With
+  `TRAIN_BATCH_SIZE=2`, that consumes 500 prompts. Set it to `-1` to run a full
+  epoch.
+- `SAVE_FREQ=50` writes a checkpoint every 50 steps; use `-1` to disable.
+- Avoid running unrelated GPU keep-alive or occupancy scripts during training;
+  they can starve Unity resets and trigger env timeouts.
+- For multi-GPU vLLM, prefer a tensor-parallel setting that creates a single
+  EngineCore for the rollout process. If you change TP/DP topology, verify that
+  vLLM ports do not race.
 
 ## Configuration
 
