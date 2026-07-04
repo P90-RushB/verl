@@ -19,6 +19,10 @@ env_cfg:
   reset_timeout_s: 600
   step_timeout_s: 120
   close_timeout_s: 60
+  # Recycle each Unity runtime after this many completed interactions. This bounds
+  # long-running runtime growth even when training on a single task. 0 disables
+  # proactive recycling.
+  max_interactions_per_runtime: 64
   runtime_sandbox:
     enabled: true
     runtime_platform: linux
