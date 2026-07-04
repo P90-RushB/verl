@@ -97,6 +97,7 @@ class AgentArkEnvClient:
         task_name: Optional[str] = None,
         group_seed: Optional[int] = None,
         unity_env_id: Optional[int] = None,
+        uid: Optional[str] = None,
     ) -> Dict[str, Any]:
         payload = await asyncio.to_thread(
             self._post,
@@ -107,6 +108,7 @@ class AgentArkEnvClient:
                 "task_name": task_name,
                 "group_seed": group_seed,
                 "unity_env_id": unity_env_id,
+                "uid": uid,
             },
         )
         if isinstance(payload.get("obs"), dict):

@@ -194,6 +194,13 @@ class AgentArkEnvAgentLoop(AgentLoopBase):
         if not isinstance(extra_info, dict):
             extra_info = {}
 
+        # verl assigns one uid per prompt and repeats it across the n rollout
+        # samples. When task_name is not pinned, the AgentArk server can map this
+        # uid to a deterministic task/seed so the whole GRPO group shares a task.
+        group_uid = kwargs.get("uid")
+        if group_uid is not None and not isinstance(group_uid, str):
+            group_uid = str(group_uid)
+
         client = AgentArkEnvClient(
             base_url=f"{self.server_host}:{self.server_port}",
             timeout=self.server_timeout,
@@ -216,6 +223,7 @@ class AgentArkEnvAgentLoop(AgentLoopBase):
                 task_name=self._json_scalar(extra_info.get("task_name")),
                 group_seed=self._json_scalar(extra_info.get("group_seed")),
                 unity_env_id=self._json_scalar(extra_info.get("unity_env_id")),
+                uid=group_uid,
             )
             env_id = str(started.get("env_id", "") or "")
             if not env_id:

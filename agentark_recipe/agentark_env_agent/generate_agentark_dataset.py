@@ -178,7 +178,16 @@ def main() -> None:
     parser.add_argument("--env-name", type=str, default="AgentArk-FakeEnv-v0")
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--group-seed-start", type=int, default=None)
-    parser.add_argument("--task-name", type=str, default="", help="Optional AgentArk task folder/name passed to env reset")
+    parser.add_argument(
+        "--task-name",
+        type=str,
+        default="",
+        help=(
+            "Optional AgentArk task folder/name. Leave empty (default) to write "
+            "task_name=None so the env server picks the task deterministically per "
+            "GRPO group (uid-based). Set it only to pin a specific task."
+        ),
+    )
     parser.add_argument(
         "--task-names",
         nargs="*",

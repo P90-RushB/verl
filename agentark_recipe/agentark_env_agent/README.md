@@ -16,6 +16,24 @@ environment (Python 3.12). They communicate over HTTP:
   self-contained HTTP client (`env_client.py`, depends only on `requests`). The
   training environment does NOT import the `agent_ark` package.
 
+## Task selection
+
+There are two modes, decided per dataset row:
+
+1. **Pinned task** - the dataset row sets `extra_info.task_name` and optionally
+   `group_seed` / `unity_env_id`. The agent loop forwards these values and the
+   env resets to exactly that task.
+
+2. **Server-managed task** - the dataset row leaves `task_name=None`. The agent
+   loop forwards the GRPO group id (`uid`) to the env server, which maps
+   `uid -> (task_name, group_seed)` deterministically. verl assigns one `uid`
+   per prompt and repeats it across the `n` rollout samples, so every sample in
+   a GRPO group stays on the same task and seed while different groups spread
+   across the server-side task list.
+
+The server-side mode is recommended for RL because task selection policy stays
+inside AgentArk and can evolve without changing the verl-side recipe.
+
 ## Usage
 
 1. Start (and warm up) the env server in a separate shell:
@@ -24,11 +42,18 @@ environment (Python 3.12). They communicate over HTTP:
    bash agent-ark/scripts/run_env_server_mlagents.sh   # serves 127.0.0.1:18080
    ```
 
-2. Generate the dataset (task/seed/unity_env_id are written into `extra_info`,
-   which the agent loop uses to reset the matching env):
+2. Generate the dataset:
 
    ```bash
    DATA_DIR=/path/to/agentark_data
+
+   # Server-managed tasks: omit --task-name so task_name=None and the server
+   # chooses the task per GRPO group from uid.
+   python agentark_recipe/agentark_env_agent/generate_agentark_dataset.py \
+       --local-save-dir "${DATA_DIR}" \
+       --num-train 1000 --num-test 200
+
+   # Or pin a specific task:
    python agentark_recipe/agentark_env_agent/generate_agentark_dataset.py \
        --local-save-dir "${DATA_DIR}" \
        --task-name my_task --num-train 1000 --num-test 200
