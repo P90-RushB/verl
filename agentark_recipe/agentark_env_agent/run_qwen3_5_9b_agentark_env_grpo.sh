@@ -6,7 +6,7 @@
 #
 #   bash agent-ark/scripts/run_env_server_mlagents.sh   # serves 127.0.0.1:18080
 #
-# This training process connects to that server over HTTP via VerlEnvClient.
+# This training process connects to that server over HTTP via a self-contained client.
 # The AGENTARK_* env vars (env_path / mod_path / runtime sandbox paths) are read
 # by the agent loop config (config/agent_loop.yaml) through ${oc.env:...}.
 
@@ -49,7 +49,7 @@ ROLLOUT_TP=${ROLLOUT_TP:-4}
 ROLLOUT_NAME=${ROLLOUT_NAME:-vllm}
 AGENT_NUM_WORKERS=${AGENT_NUM_WORKERS:-4}
 TOTAL_EPOCHS=${TOTAL_EPOCHS:-1}
-TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-1}
+TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:--1}
 SAVE_FREQ=${SAVE_FREQ:--1}
 TEST_FREQ=${TEST_FREQ:--1}
 PROJECT_NAME=${PROJECT_NAME:-verl_grpo_agentark_env}
@@ -108,7 +108,7 @@ fi
     actor_rollout_ref.model.use_remove_padding=False \
     actor_rollout_ref.model.use_fused_kernels=False \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
-    actor_rollout_ref.model.enable_activation_offload=True \
+    actor_rollout_ref.model.enable_activation_offload=False \
     actor_rollout_ref.actor.strategy=fsdp2 \
     actor_rollout_ref.ref.strategy=fsdp2 \
     actor_rollout_ref.actor.optim.lr=1e-6 \
@@ -122,9 +122,9 @@ fi
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.entropy_coeff=0.0 \
     actor_rollout_ref.actor.ulysses_sequence_parallel_size=1 \
-    actor_rollout_ref.actor.fsdp_config.param_offload=True \
-    actor_rollout_ref.actor.fsdp_config.optimizer_offload=True \
-    actor_rollout_ref.actor.fsdp_config.offload_policy=True \
+    actor_rollout_ref.actor.fsdp_config.param_offload=False \
+    actor_rollout_ref.actor.fsdp_config.optimizer_offload=False \
+    actor_rollout_ref.actor.fsdp_config.offload_policy=False \
     actor_rollout_ref.rollout.name=${ROLLOUT_NAME} \
     actor_rollout_ref.rollout.mode=async \
     actor_rollout_ref.rollout.tensor_model_parallel_size=${ROLLOUT_TP} \
@@ -149,8 +149,8 @@ fi
     actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=${PPO_MAX_TOKEN_LEN_PER_GPU} \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.ref.use_torch_compile=False \
-    actor_rollout_ref.ref.fsdp_config.param_offload=True \
-    actor_rollout_ref.ref.fsdp_config.offload_policy=True \
+    actor_rollout_ref.ref.fsdp_config.param_offload=False \
+    actor_rollout_ref.ref.fsdp_config.offload_policy=False \
     trainer.critic_warmup=0 \
     trainer.balance_batch=True \
     trainer.logger='["console"]' \

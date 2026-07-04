@@ -10,7 +10,7 @@ actions, while reward comes from the environment.
 The AgentArk env must run on Python 3.10, which differs from the RL training
 environment (Python 3.12). They communicate over HTTP:
 
-- **Env server (py3.10)**: `agent_ark.ark_env.run_agentark_env_server` exposes a
+- **Env server (py3.10)**: `agent_ark.ark_env.serving.run_server` exposes a
   FastAPI server (`acquire_start` / `step` / `release`) wrapping `ArkEnv`.
 - **Training (py3.12)**: `AgentArkEnvAgentLoop` reaches the server through a
   self-contained HTTP client (`env_client.py`, depends only on `requests`). The
