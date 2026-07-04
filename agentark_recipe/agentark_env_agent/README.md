@@ -91,21 +91,21 @@ ROLLOUT_TP=8 ROLLOUT_N=16 \
 TRAIN_BATCH_SIZE=1 PPO_MINI_BATCH_SIZE=1 \
 AGENT_NUM_WORKERS=8 \
 TOTAL_EPOCHS=1 \
-TOTAL_TRAINING_STEPS=250 \
-SAVE_FREQ=50 TEST_FREQ=-1 \
+TOTAL_TRAINING_STEPS=1000 \
+SAVE_FREQ=250 TEST_FREQ=-1 \
 TRAINER_LOGGER='["console","tensorboard"]' \
 TENSORBOARD_DIR=/path/to/tensorboard/agentark_qwen3_5_9b \
 bash agentark_recipe/agentark_env_agent/run_qwen3_5_9b_agentark_env_grpo.sh \
 2>&1 | tee /tmp/train_agentark.log
 ```
 
-- `TOTAL_TRAINING_STEPS=250` stops after 250 steps. With
-  `TRAIN_BATCH_SIZE=1`, that consumes 250 prompts. Set it to `-1` to run a full
-  epoch.
+- `TOTAL_TRAINING_STEPS=1000` stops after 1000 steps. With
+  `TRAIN_BATCH_SIZE=1`, that consumes 1000 prompts. Set it to `-1` to run a
+  full epoch.
 - TensorBoard is enabled by adding `tensorboard` to `TRAINER_LOGGER`. If
   `TENSORBOARD_DIR` is unset, verl writes to
   `tensorboard_log/${PROJECT_NAME}/${EXPERIMENT_NAME}` under the launch cwd.
-- `SAVE_FREQ=50` writes a checkpoint every 50 steps; use `-1` to disable.
+- `SAVE_FREQ=250` writes a checkpoint every 250 steps; use `-1` to disable.
 - Avoid running unrelated GPU keep-alive or occupancy scripts during training;
   they can starve Unity resets and trigger env timeouts.
 - For multi-GPU vLLM, prefer a tensor-parallel setting that creates a single
