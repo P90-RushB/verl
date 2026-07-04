@@ -576,10 +576,10 @@ class RayPPOTrainer:
         reward_keys = set({"data_source", "reward_model", "extra_info", "uid"}) & batch.non_tensor_batch.keys()
 
         # pop those keys for generation
-        batch_keys_to_pop = []
+        batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
         non_tensor_batch_keys_to_pop = set(batch.non_tensor_batch.keys()) - reward_keys
         gen_batch = batch.pop(
-            batch_keys=batch_keys_to_pop,
+            batch_keys=[key for key in batch_keys_to_pop if key in batch.batch.keys()],
             non_tensor_batch_keys=list(non_tensor_batch_keys_to_pop),
         )
 
@@ -857,6 +857,8 @@ class RayPPOTrainer:
                     OmegaConf.select(self.config.global_profiler.global_tool_config.nsys, "worker_nsight_options")
                 )
         wg_kwargs["device_name"] = self.device_name
+        if OmegaConf.select(self.config.trainer, "ray_master_port_range") is not None:
+            wg_kwargs["master_port_range"] = OmegaConf.to_container(self.config.trainer.ray_master_port_range)
 
         for resource_pool, class_dict in self.resource_pool_to_cls.items():
             if not class_dict:
