@@ -34,16 +34,16 @@ if [ -f "${AGENT_ARK_ROOT}/.env" ]; then
 fi
 
 NNODES=${NNODES:-1}
-NGPUS_PER_NODE=${NGPUS_PER_NODE:-4}
-TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-8}
-PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-8}
+NGPUS_PER_NODE=${NGPUS_PER_NODE:-8}
+TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-1}
+PPO_MINI_BATCH_SIZE=${PPO_MINI_BATCH_SIZE:-1}
 MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-4096}
 MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-4096}
 PPO_MAX_TOKEN_LEN_PER_GPU=${PPO_MAX_TOKEN_LEN_PER_GPU:-12288}
 # GRPO needs a group of >1 samples per prompt to form a meaningful baseline; with
 # ROLLOUT_N=1 every group has size 1 -> advantage degenerates to the raw reward.
-ROLLOUT_N=${ROLLOUT_N:-5}
-ROLLOUT_TP=${ROLLOUT_TP:-4}
+ROLLOUT_N=${ROLLOUT_N:-16}
+ROLLOUT_TP=${ROLLOUT_TP:-8}
 # vLLM is the validated rollout backend for Qwen3.5 (SGLang produced blank
 # outputs for Qwen3.5 multimodal). Override with ROLLOUT_NAME=sglang if needed.
 ROLLOUT_NAME=${ROLLOUT_NAME:-vllm}
@@ -54,6 +54,7 @@ SAVE_FREQ=${SAVE_FREQ:--1}
 TEST_FREQ=${TEST_FREQ:--1}
 PROJECT_NAME=${PROJECT_NAME:-verl_grpo_agentark_env}
 EXPERIMENT_NAME=${EXPERIMENT_NAME:-qwen3_5_9b_agentark_env_grpo}
+TRAINER_LOGGER=${TRAINER_LOGGER:-'["console"]'}
 SGLANG_JSON_MODEL_OVERRIDE_ARGS=${SGLANG_JSON_MODEL_OVERRIDE_ARGS:-'"{\"pad_token_id\":248044}"'}
 
 export HYDRA_FULL_ERROR=${HYDRA_FULL_ERROR:-1}
@@ -153,7 +154,7 @@ fi
     actor_rollout_ref.ref.fsdp_config.offload_policy=False \
     trainer.critic_warmup=0 \
     trainer.balance_batch=True \
-    trainer.logger='["console"]' \
+    trainer.logger="${TRAINER_LOGGER}" \
     trainer.project_name=${PROJECT_NAME} \
     trainer.experiment_name=${EXPERIMENT_NAME} \
     trainer.n_gpus_per_node=${NGPUS_PER_NODE} \
