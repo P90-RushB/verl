@@ -7,8 +7,8 @@ from agentark_recipe.agentark_env_agent.env_client import AgentArkEnvClient
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopMetrics, AgentLoopOutput, register
 from verl.utils.profiler import simple_timer
-from verl.utils.tokenizer import get_processor_token_id
 from verl.utils.rollout_trace import rollout_trace_op
+from verl.utils.tokenizer import get_processor_token_id
 from verl.workers.rollout.replica import TokenOutput
 
 logger = logging.getLogger(__file__)
@@ -77,7 +77,11 @@ class AgentArkEnvAgentLoop(AgentLoopBase):
 
     @property
     def _image_token_id(self) -> Optional[int]:
-        """Resolve and cache the processor image placeholder token id."""
+        """Resolve (and cache) the processor's image placeholder token id.
+
+        Returns None when training is text-only (no processor / no image token),
+        in which case image/token re-alignment is a no-op.
+        """
         if not hasattr(self, "_cached_image_token_id"):
             processor = getattr(self, "processor", None)
             self._cached_image_token_id = get_processor_token_id(processor, "image")
@@ -86,24 +90,48 @@ class AgentArkEnvAgentLoop(AgentLoopBase):
     def _align_response_and_images(
         self, prompt_ids: list[int], response_ids: list[int], image_data: list[Any]
     ) -> tuple[list[int], int]:
-        """Align a length-truncated response with accumulated images.
+        """Align a length-truncated response with its accumulated images.
 
-        Multi-turn rollouts append observation images in the same order their
-        placeholder tokens enter the sequence. If response truncation cuts an
-        image placeholder run, downstream processors can see more images than
-        surviving image tokens. Drop a trailing partial image run and keep only
-        images whose placeholder runs still survive.
+        Images are appended to ``image_data`` in the same order their placeholder
+        tokens enter the sequence (prompt first, then each observation turn).
+        Truncating ``response_ids`` to ``response_length`` can cut image placeholder
+        tokens while their images stay in ``image_data``; feeding that mismatch
+        downstream makes the processor emit more visual features than there are
+        image tokens and blows up the actor forward pass (attention reshape size
+        mismatch).
+
+        Each image expands into a *run* of consecutive placeholder tokens
+        (Qwen3.5: many ``image_token_id`` tokens per image). The truncation point
+        may land in the middle of such a run, leaving a partial run whose image
+        cannot be fully reconstructed. We therefore:
+          1. drop any trailing *partial* image run from ``response_ids`` (so no
+             half-image placeholder survives), then
+          2. count the fully-present image runs and keep exactly that many images.
+
+        Returns the (possibly shortened) ``response_ids`` and the number of images
+        to keep. Pure-text training (no image token) is a no-op.
         """
         image_token_id = self._image_token_id
         if image_token_id is None or not image_data:
             return response_ids, len(image_data)
 
+        # Detect a partial image run at the very end of the full kept sequence.
+        # If the sequence ends inside an image run, that run was cut by truncation
+        # iff appending one more image token would have continued it -- i.e. the
+        # run is "open" at the truncation boundary. We conservatively treat a
+        # trailing image run as partial and strip it from response_ids so only
+        # whole-image runs remain. Runs that legitimately end before the boundary
+        # (followed by a non-image token) are complete and kept.
         if response_ids and response_ids[-1] == image_token_id:
+            # Walk back over the trailing image-token run and drop it entirely.
             cut = len(response_ids)
             while cut > 0 and response_ids[cut - 1] == image_token_id:
                 cut -= 1
             response_ids = response_ids[:cut]
 
+        # Count fully-present image runs across prompt + (now boundary-aligned)
+        # response. That equals the number of images whose placeholder tokens are
+        # all present, so image_data is sliced to the same count.
         num_image_runs = 0
         prev_is_image = False
         for token_id in prompt_ids + response_ids:
@@ -235,9 +263,10 @@ class AgentArkEnvAgentLoop(AgentLoopBase):
         if not isinstance(extra_info, dict):
             extra_info = {}
 
-        # verl assigns one uid per prompt and repeats it across the n rollout
-        # samples. When task_name is not pinned, the AgentArk server can map this
-        # uid to a deterministic task/seed so the whole GRPO group shares a task.
+        # GRPO group id: verl assigns one uuid per prompt and repeats it across the
+        # n rollout samples, so all samples in a group share the same uid. We pass
+        # it to the env server which (when task_name is not pinned) deterministically
+        # maps uid -> task, keeping the whole group on the same task.
         group_uid = kwargs.get("uid")
         if group_uid is not None and not isinstance(group_uid, str):
             group_uid = str(group_uid)
@@ -358,13 +387,23 @@ class AgentArkEnvAgentLoop(AgentLoopBase):
         if response_logprobs:
             response_logprobs = response_logprobs[: self.response_length]
 
-        response_ids, num_images_keep = self._align_response_and_images(prompt_ids, response_ids, image_data)
+        # Truncating to response_length can cut image placeholder tokens (possibly
+        # mid-run) while their images remain in image_data. Re-align: drop any
+        # trailing partial image run from response_ids and keep only the images
+        # whose placeholder runs fully survive, so image count == image-token count
+        # downstream (otherwise the actor forward pass reshape fails).
+        response_ids, num_images_keep = self._align_response_and_images(
+            prompt_ids, response_ids, image_data
+        )
+        # Keep masks/logprobs consistent with any tokens removed above.
         response_mask = response_mask[: len(response_ids)]
         if response_logprobs:
             response_logprobs = response_logprobs[: len(response_ids)]
         image_data = image_data[:num_images_keep]
         output_response_logprobs = response_logprobs if response_logprobs else None
 
+        # Stripping a trailing partial image run (or length truncation) may leave
+        # no trainable token. Guarantee at least one so advantage/loss is defined.
         if not any(mask == 1 for mask in response_mask):
             pad_token_id = self.tokenizer.pad_token_id or 0
             response_ids = response_ids + [pad_token_id]
