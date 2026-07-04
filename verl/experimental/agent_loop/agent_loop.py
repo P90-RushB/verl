@@ -761,6 +761,27 @@ class AgentLoopWorker:
             extra_fields=output.extra_fields,
         )
 
+    def _dedup_multimodal_token_runs(self, input_ids: list[int]) -> list[int]:
+        token_ids = {
+            token_id
+            for token_id in (
+                get_processor_token_id(self.processor, "image"),
+                get_processor_token_id(self.processor, "video"),
+            )
+            if token_id is not None
+        }
+        if not token_ids:
+            return input_ids
+
+        deduped_input_ids = []
+        previous_token_id = None
+        for token_id in input_ids:
+            if token_id in token_ids and token_id == previous_token_id:
+                continue
+            deduped_input_ids.append(token_id)
+            previous_token_id = token_id
+        return deduped_input_ids
+
     def _compute_multi_modal_inputs(self, output, input_ids) -> dict[str, torch.Tensor]:
         """Compute multi-modal inputs with image, video and audio."""
         multi_modal_inputs = {}
@@ -771,7 +792,8 @@ class AgentLoopWorker:
         images = multi_modal_data.get("images")
         videos = multi_modal_data.get("videos")
         audios = multi_modal_data.get("audios")
-        current_text = self.tokenizer.decode(input_ids.squeeze(0), skip_special_tokens=True)
+        input_ids = self._dedup_multimodal_token_runs(input_ids.squeeze(0).tolist())
+        current_text = self.tokenizer.decode(input_ids, skip_special_tokens=False)
 
         multi_modal_inputs = build_multimodal_processor_inputs(
             self.processor,
