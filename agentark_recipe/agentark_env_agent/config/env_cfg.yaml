@@ -1,0 +1,42 @@
+# Runtime config for the AgentArk env server connection + env_cfg.
+# Loaded by AgentArkEnvAgentLoop via a plain OmegaConf.load (per-instance), so that
+# concurrent agent-loop instantiations do NOT share a single DictConfig (sharing the
+# hydra registry config across asyncio.gather workers drains nested values).
+# AGENTARK_* paths are resolved from environment variables injected into the Ray
+# runtime env by the training launch script.
+server:
+  host: "http://127.0.0.1"
+  port: 18080
+  timeout: 1200
+
+env_cfg:
+  env_path: ${oc.env:AGENTARK_ENV_PATH}
+  mod_path: ${oc.env:AGENTARK_MOD_PATH}
+  task_type: RLTask
+  runtime_sandbox:
+    enabled: true
+    runtime_platform: linux
+    template_root: ${oc.env:AGENTARK_RUNTIME_TEMPLATE_ROOT}
+    template_env_path: ${oc.env:AGENTARK_ENV_PATH}
+    template_mod_path: ${oc.env:AGENTARK_MOD_PATH}
+    shared_task_store_path: ${oc.env:AGENTARK_TASK_STORE_PATH}
+    pool_root: ${oc.env:AGENTARK_RUNTIME_POOL_ROOT}
+    pool_size: 10
+    auto_prepare: true
+    link_mode: symlink
+  env_config_overrides:
+    num_parallel_envs: 1
+    virtual_display: true
+    env_wrapper_cfg:
+      context_manager:
+        history:
+          max_history_attempts: 0
+          max_history_steps_per_attempt: 0
+          sample_size: 0
+        messages:
+          enabled: true
+          only_return_messages: true
+          append_only: true
+          return_mode: delta
+          history_only_on_attempt_start: true
+          repeat_task_prompt_on_auto_reset: false

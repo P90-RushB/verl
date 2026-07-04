@@ -1,0 +1,10 @@
+- name: agentark_env_agent
+  _target_: agentark_recipe.agentark_env_agent.agentark_env_agent_loop.AgentArkEnvAgentLoop
+  max_env_steps: 5
+  max_tokens_per_turn: null
+  acquire_env: true
+  release_env_on_finalize: true
+  # Path to the server/env_cfg yaml. It is loaded per-instance inside the agent
+  # loop (NOT inlined here) so that concurrent agent-loop instantiations don't
+  # share/drain a single nested DictConfig from the hydra registry.
+  env_config_file: agentark_recipe/agentark_env_agent/config/env_cfg.yaml

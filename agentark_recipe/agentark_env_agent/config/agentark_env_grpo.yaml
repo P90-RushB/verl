@@ -1,0 +1,42 @@
+hydra:
+  searchpath:
+    - file://verl/trainer/config
+
+defaults:
+  - ppo_trainer
+  - _self_
+
+data:
+  max_prompt_length: 4096
+  max_response_length: 2048
+  train_batch_size: 8
+  return_raw_chat: True
+  return_multi_modal_inputs: False
+  filter_overlong_prompts: False
+  truncation: error
+  custom_cls:
+    path: "agentark_recipe/agentark_env_agent/agentark_dataset.py"
+    name: CustomAgentArkEnvDataset
+  apply_chat_template_kwargs:
+    add_vision_id: False
+
+actor_rollout_ref:
+  model:
+    use_remove_padding: False
+    trust_remote_code: True
+  actor:
+    strategy: fsdp2
+  ref:
+    strategy: fsdp2
+  rollout:
+    name: vllm
+    mode: async
+    agent:
+      default_agent_loop: agentark_env_agent
+      agent_loop_config_path: agentark_recipe/agentark_env_agent/config/agent_loop.yaml
+      num_workers: 4
+    multi_turn:
+      enable: True
+      max_assistant_turns: 5
+      max_user_turns: 5
+      max_parallel_calls: 1

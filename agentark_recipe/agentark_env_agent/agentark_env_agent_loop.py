@@ -1,0 +1,357 @@
+import logging
+import os
+from typing import Any, Optional
+from uuid import uuid4
+
+from agentark_recipe.agentark_env_agent.env_client import AgentArkEnvClient
+
+from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopMetrics, AgentLoopOutput, register
+from verl.utils.profiler import simple_timer
+from verl.utils.rollout_trace import rollout_trace_op
+from verl.workers.rollout.replica import TokenOutput
+
+logger = logging.getLogger(__file__)
+logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+@register("agentark_env_agent")
+class AgentArkEnvAgentLoop(AgentLoopBase):
+    """AgentLoop that drives an AgentArk Unity environment through the py3.10 env server.
+
+    The env runs in a separate Python 3.10 process and is reached over HTTP via
+    ``AgentArkEnvClient``. Each rollout:
+    - acquires + resets an env (``acquire_start``) using dataset-provided
+      ``task_name`` / ``group_seed`` / ``unity_env_id``
+    - feeds the initial observation (OpenAI multimodal messages) to the model
+    - loops generate -> step until the env signals done / step or length budget
+    - releases the env on finalize.
+    """
+
+    def __init__(
+        self,
+        *args,
+        env_config_file: Optional[str] = None,
+        server: Optional[dict] = None,
+        env_cfg: Optional[dict] = None,
+        max_env_steps: int = 5,
+        max_tokens_per_turn: int | None = None,
+        acquire_env: bool = True,
+        release_env_on_finalize: bool = True,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        # NOTE: verl stores a single DictConfig per agent in its registry and calls
+        # hydra.utils.instantiate on that SAME object for every rollout. Under
+        # concurrent instantiation the config keys get drained, so kwargs such as
+        # ``env_config_file`` / ``server`` / ``env_cfg`` arrive populated only for the
+        # first instance and are None afterwards. To stay robust we ALWAYS load the
+        # env config from a fixed module-relative file, independent of these kwargs.
+        if not env_config_file:
+            env_config_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config", "env_cfg.yaml")
+        file_cfg = self._load_env_config_file(env_config_file)
+        if server is None:
+            server = file_cfg.get("server")
+        if env_cfg is None:
+            env_cfg = file_cfg.get("env_cfg")
+
+        server = self._to_plain_container(server) or {}
+        self.server_host = str(server.get("host", "http://127.0.0.1"))
+        self.server_port = int(server.get("port", 18080))
+        self.server_timeout = float(server.get("timeout", 1200.0))
+        # env_cfg arrives as a (nested) DictConfig; coerce to plain python
+        # containers so it can be JSON-serialized in the env server request.
+        self.env_cfg = self._to_plain_container(env_cfg) or {}
+        self.max_env_steps = max_env_steps
+        self.max_tokens_per_turn = max_tokens_per_turn
+        self.acquire_env = acquire_env
+        self.release_env_on_finalize = release_env_on_finalize
+        self.prompt_length = self.rollout_config.prompt_length
+        self.response_length = self.rollout_config.response_length
+        if not (isinstance(self.env_cfg, dict) and self.env_cfg.get("env_path")):
+            logger.warning(
+                "[agentark] env_cfg missing env_path; keys=%s AGENTARK_ENV_PATH=%s",
+                sorted(self.env_cfg.keys()) if isinstance(self.env_cfg, dict) else type(self.env_cfg).__name__,
+                os.environ.get("AGENTARK_ENV_PATH"),
+            )
+
+    @staticmethod
+    def _load_env_config_file(path: str) -> dict:
+        """Load + fully resolve the server/env_cfg yaml into plain python containers.
+
+        Resolving here (per instance) reads the AGENTARK_* env vars present in the
+        worker process and produces an independent dict, avoiding shared-state
+        drainage across concurrent instantiations.
+        """
+        from omegaconf import OmegaConf
+
+        resolved_path = path
+        if not os.path.isabs(resolved_path) and not os.path.exists(resolved_path):
+            here = os.path.dirname(os.path.abspath(__file__))
+            candidate = os.path.join(here, os.path.relpath(path, "agentark_recipe/agentark_env_agent"))
+            if os.path.exists(candidate):
+                resolved_path = candidate
+        cfg = OmegaConf.load(resolved_path)
+        return OmegaConf.to_container(cfg, resolve=True)
+
+    @staticmethod
+    def _to_plain_container(value: Any) -> Any:
+        """Recursively convert OmegaConf DictConfig/ListConfig to plain dict/list.
+
+        The agent loop config is loaded by hydra/OmegaConf, so ``server`` and
+        ``env_cfg`` are DictConfig objects that ``requests``/``json`` cannot
+        serialize. Convert them to native containers before sending to the server.
+        """
+        try:
+            from omegaconf import OmegaConf
+
+            if OmegaConf.is_config(value):
+                return OmegaConf.to_container(value, resolve=True)
+        except Exception:
+            pass
+        return value
+
+    @staticmethod
+    def _json_scalar(value: Any) -> Any:
+        """Coerce numpy / OmegaConf scalars to JSON-serializable python scalars."""
+        if value is None:
+            return None
+        if hasattr(value, "item"):
+            try:
+                return value.item()
+            except Exception:
+                pass
+        return value
+
+    @staticmethod
+    def _normalize_message_part(part: Any) -> Optional[dict]:
+        """Convert an OpenAI-style content part into verl multimodal format."""
+        if not isinstance(part, dict):
+            return part
+
+        part_type = part.get("type")
+        if part_type == "image_url":
+            image_url = part.get("image_url", part.get("url", ""))
+            if isinstance(image_url, dict):
+                image_url = image_url.get("url", "")
+            return {"type": "image", "image": image_url} if image_url else None
+
+        if part_type == "image":
+            image_value = part.get("image")
+            if not image_value and "image_url" in part:
+                image_value = part.get("image_url")
+                if isinstance(image_value, dict):
+                    image_value = image_value.get("url", "")
+            return {"type": "image", "image": image_value} if image_value else None
+
+        if part_type == "video" and not part.get("video"):
+            return None
+
+        return dict(part)
+
+    @classmethod
+    def _normalize_messages(cls, messages: list[dict]) -> list[dict]:
+        normalized: list[dict] = []
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            item = dict(msg)
+            content = item.get("content")
+            if isinstance(content, list):
+                parts = [p for part in content if (p := cls._normalize_message_part(part)) is not None]
+                item["content"] = parts or [{"type": "text", "text": ""}]
+            normalized.append(item)
+        return normalized
+
+    @classmethod
+    def _obs_to_messages(cls, obs: dict, *, drop_assistant: bool = False) -> list[dict]:
+        if not isinstance(obs, dict):
+            return [{"role": "user", "content": [{"type": "text", "text": ""}]}]
+
+        msgs = obs.get("messages")
+        if isinstance(msgs, list) and msgs:
+            if drop_assistant:
+                msgs = [m for m in msgs if not (isinstance(m, dict) and m.get("role") == "assistant")]
+                if not msgs:
+                    return [{"role": "user", "content": [{"type": "text", "text": ""}]}]
+            return cls._normalize_messages(msgs)
+
+        # Fallback for raw vis/step_msg observations.
+        content: list[dict] = []
+        vis = obs.get("vis")
+        if isinstance(vis, list):
+            for cam_frames in vis:
+                if isinstance(cam_frames, list) and cam_frames:
+                    content.append({"type": "image", "image": cam_frames[-1]})
+        content.append({"type": "text", "text": str(obs.get("step_msg", "") or "")})
+        return [{"role": "user", "content": content}]
+
+    @rollout_trace_op
+    async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
+        raw_prompt = list(kwargs["raw_prompt"])
+        extra_info = kwargs.get("extra_info", {}) or {}
+        if hasattr(extra_info, "item"):
+            extra_info = extra_info.item()
+        if not isinstance(extra_info, dict):
+            extra_info = {}
+
+        client = AgentArkEnvClient(
+            base_url=f"{self.server_host}:{self.server_port}",
+            timeout=self.server_timeout,
+        )
+        env_id: Optional[str] = None
+        request_id = uuid4().hex
+        metrics: dict[str, Any] = {}
+        response_mask: list[int] = []
+        response_logprobs: list[float] = []
+        env_infos: list[dict[str, Any]] = []
+        turn_scores: list[float] = []
+        assistant_turns = 0
+        env_turns = 0
+        done = False
+
+        try:
+            started = await client.aacquire_start_env(
+                cfg=self.env_cfg,
+                env_id=None,
+                task_name=self._json_scalar(extra_info.get("task_name")),
+                group_seed=self._json_scalar(extra_info.get("group_seed")),
+                unity_env_id=self._json_scalar(extra_info.get("unity_env_id")),
+            )
+            env_id = str(started.get("env_id", "") or "")
+            if not env_id:
+                raise RuntimeError("acquire_start returned empty env_id")
+
+            # The env returns the full initial conversation (system + task prompt +
+            # image). Use it as the prompt directly; fall back to the dataset's
+            # raw_prompt only if the env returns nothing usable.
+            initial_messages = self._obs_to_messages(started.get("obs", {}))
+            messages = initial_messages if initial_messages else list(raw_prompt)
+
+            multi_modal_data = await self.process_multi_modal_info(messages)
+            image_data = list(multi_modal_data.get("images") or [])
+            mm_processor_kwargs = self._get_mm_processor_kwargs(None)
+
+            prompt_ids = await self.apply_chat_template(
+                messages,
+                images=image_data or None,
+                mm_processor_kwargs=mm_processor_kwargs,
+            )
+            full_ids = list(prompt_ids)
+
+            while not done and env_turns < self.max_env_steps:
+                if len(response_mask) >= self.response_length:
+                    break
+
+                output = await self._generate(
+                    request_id, full_ids, sampling_params, image_data, mm_processor_kwargs, metrics
+                )
+                assistant_turns += 1
+                action_ids = list(output.token_ids)
+                action_text = self.tokenizer.decode(action_ids, skip_special_tokens=True)
+
+                messages.append({"role": "assistant", "content": action_text})
+                full_ids.extend(action_ids)
+                response_mask.extend([1] * len(action_ids))
+                if output.log_probs is not None:
+                    response_logprobs.extend(list(output.log_probs))
+
+                if len(response_mask) >= self.response_length:
+                    break
+
+                step_payload = await client.astep_env(env_id, action=action_text, assistant=action_text)
+                reward = float(step_payload.get("reward", 0.0))
+                done = bool(step_payload.get("done", False))
+                info = step_payload.get("info", {}) or {}
+                env_infos.append(info)
+                turn_scores.append(reward)
+                env_turns += 1
+
+                if done:
+                    break
+
+                obs_messages = self._obs_to_messages(step_payload.get("obs", {}), drop_assistant=True)
+                messages.extend(obs_messages)
+
+                obs_multi_modal_data = await self.process_multi_modal_info(obs_messages)
+                observation_images = list(obs_multi_modal_data.get("images") or [])
+
+                observation_ids = await self.apply_chat_template(
+                    obs_messages,
+                    images=observation_images or None,
+                    mm_processor_kwargs=mm_processor_kwargs,
+                    remove_system_prompt=True,
+                )
+
+                # Only commit observation images after we are certain their placeholder
+                # tokens will be appended to full_ids, otherwise multi_modal image features
+                # and image tokens go out of sync during the actor forward pass.
+                if len(response_mask) + len(observation_ids) >= self.response_length:
+                    break
+
+                full_ids.extend(observation_ids)
+                response_mask.extend([0] * len(observation_ids))
+                if response_logprobs:
+                    response_logprobs.extend([0.0] * len(observation_ids))
+                if observation_images:
+                    image_data.extend(observation_images)
+        finally:
+            if env_id and self.release_env_on_finalize:
+                try:
+                    await client.arelease_env(env_id)
+                except Exception:
+                    logger.exception("AgentArk env release failed: env_id=%s", env_id)
+            client.close()
+
+        if not any(mask == 1 for mask in response_mask):
+            pad_token_id = self.tokenizer.pad_token_id or 0
+            full_ids.append(pad_token_id)
+            response_mask.append(1)
+            if response_logprobs:
+                response_logprobs.append(0.0)
+
+        response_ids = full_ids[len(prompt_ids):]
+        output_response_logprobs = response_logprobs[: self.response_length] if response_logprobs else None
+        return AgentLoopOutput(
+            prompt_ids=prompt_ids,
+            response_ids=response_ids[: self.response_length],
+            response_mask=response_mask[: self.response_length],
+            response_logprobs=output_response_logprobs,
+            multi_modal_data={"images": image_data},
+            mm_processor_kwargs=mm_processor_kwargs,
+            reward_score=sum(turn_scores),
+            num_turns=1 + assistant_turns + env_turns,
+            metrics=AgentLoopMetrics(**metrics),
+            extra_fields={
+                "env_infos": env_infos,
+                "turn_scores": turn_scores,
+                "tool_rewards": [0.0] * env_turns,
+                "num_env_steps": env_turns,
+                "max_env_steps": self.max_env_steps,
+            },
+        )
+
+    async def _generate(
+        self,
+        request_id: str,
+        prompt_ids: list[int],
+        sampling_params: dict[str, Any],
+        image_data: list[Any],
+        mm_processor_kwargs: dict[str, Any],
+        metrics: dict[str, Any],
+    ) -> TokenOutput:
+        params = dict(sampling_params)
+        if self.max_tokens_per_turn is not None:
+            params["max_tokens"] = min(int(params.get("max_tokens") or self.max_tokens_per_turn), self.max_tokens_per_turn)
+        with simple_timer("generate_sequences", metrics):
+            output: TokenOutput = await self.server_manager.generate(
+                request_id=request_id,
+                prompt_ids=prompt_ids,
+                sampling_params=params,
+                image_data=image_data,
+                mm_processor_kwargs=mm_processor_kwargs,
+            )
+        if metrics.get("num_preempted") is None:
+            metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1
+        else:
+            metrics["num_preempted"] += output.num_preempted if output.num_preempted is not None else 0
+        return output
