@@ -7,6 +7,7 @@ from agentark_recipe.agentark_env_agent.env_client import AgentArkEnvClient
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopBase, AgentLoopMetrics, AgentLoopOutput, register
 from verl.utils.profiler import simple_timer
+from verl.utils.tokenizer import get_processor_token_id
 from verl.utils.rollout_trace import rollout_trace_op
 from verl.workers.rollout.replica import TokenOutput
 
@@ -73,6 +74,46 @@ class AgentArkEnvAgentLoop(AgentLoopBase):
                 sorted(self.env_cfg.keys()) if isinstance(self.env_cfg, dict) else type(self.env_cfg).__name__,
                 os.environ.get("AGENTARK_ENV_PATH"),
             )
+
+    @property
+    def _image_token_id(self) -> Optional[int]:
+        """Resolve and cache the processor image placeholder token id."""
+        if not hasattr(self, "_cached_image_token_id"):
+            processor = getattr(self, "processor", None)
+            self._cached_image_token_id = get_processor_token_id(processor, "image")
+        return self._cached_image_token_id
+
+    def _align_response_and_images(
+        self, prompt_ids: list[int], response_ids: list[int], image_data: list[Any]
+    ) -> tuple[list[int], int]:
+        """Align a length-truncated response with accumulated images.
+
+        Multi-turn rollouts append observation images in the same order their
+        placeholder tokens enter the sequence. If response truncation cuts an
+        image placeholder run, downstream processors can see more images than
+        surviving image tokens. Drop a trailing partial image run and keep only
+        images whose placeholder runs still survive.
+        """
+        image_token_id = self._image_token_id
+        if image_token_id is None or not image_data:
+            return response_ids, len(image_data)
+
+        if response_ids and response_ids[-1] == image_token_id:
+            cut = len(response_ids)
+            while cut > 0 and response_ids[cut - 1] == image_token_id:
+                cut -= 1
+            response_ids = response_ids[:cut]
+
+        num_image_runs = 0
+        prev_is_image = False
+        for token_id in prompt_ids + response_ids:
+            is_image = token_id == image_token_id
+            if is_image and not prev_is_image:
+                num_image_runs += 1
+            prev_is_image = is_image
+
+        keep = min(num_image_runs, len(image_data))
+        return response_ids, keep
 
     @staticmethod
     def _load_env_config_file(path: str) -> dict:
@@ -311,19 +352,30 @@ class AgentArkEnvAgentLoop(AgentLoopBase):
                     logger.exception("AgentArk env release failed: env_id=%s", env_id)
             client.close()
 
+        response_ids = full_ids[len(prompt_ids):]
+        response_ids = response_ids[: self.response_length]
+        response_mask = response_mask[: self.response_length]
+        if response_logprobs:
+            response_logprobs = response_logprobs[: self.response_length]
+
+        response_ids, num_images_keep = self._align_response_and_images(prompt_ids, response_ids, image_data)
+        response_mask = response_mask[: len(response_ids)]
+        if response_logprobs:
+            response_logprobs = response_logprobs[: len(response_ids)]
+        image_data = image_data[:num_images_keep]
+        output_response_logprobs = response_logprobs if response_logprobs else None
+
         if not any(mask == 1 for mask in response_mask):
             pad_token_id = self.tokenizer.pad_token_id or 0
-            full_ids.append(pad_token_id)
-            response_mask.append(1)
-            if response_logprobs:
-                response_logprobs.append(0.0)
+            response_ids = response_ids + [pad_token_id]
+            response_mask = response_mask + [1]
+            if output_response_logprobs is not None:
+                output_response_logprobs = output_response_logprobs + [0.0]
 
-        response_ids = full_ids[len(prompt_ids):]
-        output_response_logprobs = response_logprobs[: self.response_length] if response_logprobs else None
         return AgentLoopOutput(
             prompt_ids=prompt_ids,
-            response_ids=response_ids[: self.response_length],
-            response_mask=response_mask[: self.response_length],
+            response_ids=response_ids,
+            response_mask=response_mask,
             response_logprobs=output_response_logprobs,
             multi_modal_data={"images": image_data},
             mm_processor_kwargs=mm_processor_kwargs,
